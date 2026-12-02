@@ -80,7 +80,11 @@ local function context(tab, win)
   local main = type(tex) == "table" and type(tex.tex) == "string" and normalize(tex.tex) or nil
   local texroot = main and vim.fs.dirname(main)
   if texroot then documents[texroot] = main end
-  local dir = name == "" and cwd or normalize(vim.fs.dirname(name))
+  local dir = cwd
+  if name ~= "" then
+    local stat = vim.uv.fs_stat(name)
+    dir = normalize(stat and stat.type == "directory" and name or vim.fs.dirname(name))
+  end
   local root, profile
 
   while dir do
