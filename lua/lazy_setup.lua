@@ -57,12 +57,9 @@ add_if(settings.plugins.persistence, "plugins.persistence")
 if settings.ui.dashboard == "classic" then
   table.insert(plugins, { import = "plugins.dashboard" })
 end
-if settings.ui.explorer == "neo-tree" or settings.ui.explorer == "hybrid" then
-  table.insert(plugins, { import = "plugins.neo-tree" })
-end
-add_if(settings.experiments.snacks, "plugins.snacks")
-add_if(settings.experiments.oil, "plugins.oil")
-add_if(settings.experiments.pet, "plugins.pet")
+table.insert(plugins, { import = "plugins.neo-tree" })
+table.insert(plugins, { import = "plugins.sidebar" })
+add_if(settings.ui.dashboard == "snacks" or settings.experiments.snacks, "plugins.snacks")
 
 -- Local plugin projects live under ~/Coding; plugins with `dev = true` use them
 -- when present and fall back to their GitHub repository when absent.

@@ -35,13 +35,10 @@ return {
   },
   ui = {
     dashboard = "classic",
-    explorer = "neo-tree",
     transparent = false,
   },
   experiments = {
     snacks = false,
-    oil = false,
-    pet = false,
   },
   ime = {
     squirrel_cli = true,
@@ -58,7 +55,8 @@ return {
 - `<C-h/j/k/l>`: window navigation
 - `<leader>pf`: find files
 - `<leader>pg`: live grep
-- `<leader>e`: Neo-tree (in tex buffers the VimTeX ToC stacks below it)
+- `<leader>e`: toggle the project sidebar
+- `<leader>fe` / `<leader>ft`: toggle the file tree / LaTeX TOC
 - `<leader>tt` / `<C-\>`: floating terminal
 - `<leader>gg`: Neogit
 
@@ -100,10 +98,15 @@ LaTeX highlighting is deliberately left to VimTeX because several VimTeX feature
 
 VimTeX + UltiSnips + Skim + latexmk/XeLaTeX remain the main workflow.
 
-In tex buffers `<leader>e` opens the explorer and the VimTeX ToC in one left
-column: tree on top (60%), ToC below (40%). Closing the tree closes the ToC.
-In the ToC window `o` / `<CR>` jump to the entry in the editor window and keep
-the ToC open; `<Space>` stays free for the leader key.
+In a TeX project, the sidebar defaults to the file tree above the LaTeX
+TOC. Each tab remembers the last visible combination per project. Use
+`:Sidebar panel` to choose a panel, or `:Sidebar profile` to override the tab's
+layout. `:Sidebar profile auto` resumes project detection.
+
+The TOC refreshes source headings on save and uses the compiled `.toc` for
+section numbers. Stale numbers are marked with 待编译 in the heading.
+Use `Enter` or `o` to jump, `h` / `l` or `za` to fold, and `r` to reload an
+externally generated TOC.
 
 `<leader>cf` formats tex on demand with `latexindent` (mason build, two-space
 indent from `latexindent.yaml`); tex is not formatted on save. A visual-mode
@@ -155,9 +158,40 @@ Prose filetypes opt into wrapping through `after/ftplugin/markdown.lua` and `aft
 
 `exrc` is enabled. Project-specific settings can live in `.nvim.lua`; Neovim's trust database still gates execution (`:trust`). This is intended for project-local MCU paths, build directories, ELF names and debugger settings rather than putting project details into the global config.
 
+### Sidebar panels
+
+Add a descriptor to `sidebar.panels` in `lua/core/settings.lua`. The list
+determines pane order. A panel supplies an `id`, `title`, `ft` and
+`open(ctx)` callback that opens a normal split. The callback receives the
+project root, tab and editor window in `ctx.root`, `ctx.tab` and `ctx.win`.
+Use `match(buf, win)` for plugins with shared filetypes and `close(win, ctx)`
+when closing the split requires a plugin command.
+
+For example, append this descriptor to try a project-specific scratch panel.
+
+```lua
+{
+  id = "project_notes",
+  title = "Project notes",
+  ft = "project-notes-panel",
+  height = 0.4,
+  open = function(ctx)
+    local buf = vim.api.nvim_create_buf(false, true)
+    vim.bo[buf].filetype = "project-notes-panel"
+    vim.bo[buf].bufhidden = "wipe"
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { ctx.root })
+    vim.api.nvim_open_win(buf, false, { split = "left", win = -1 })
+  end,
+}
+```
+
+Add `embedded = { "explorer", "project_notes" }` under `sidebar.profiles`,
+then map a project root to it under `sidebar.projects`, such as
+`["~/Coding/STM32/my-project"] = "embedded"`.
+
 ## Branch strategy
 
-`main` is the daily baseline and the branch that `~/.config/nvim` points to. Feature work lands directly on `main` with linear history.
+`main` is the daily baseline and the branch that `~/.config/nvim` points to. Daily integration work uses `dev`. Review and merge it into `main` when ready.
 
 `exp/*` branches are isolated experiments kept for reference; they are not merged wholesale into `main`. Test them with `NVIM_APPNAME` worktrees:
 

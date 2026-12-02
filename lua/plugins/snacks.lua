@@ -1,3 +1,5 @@
+local dashboard = require("core.settings").ui.dashboard == "snacks"
+
 return {
   {
     "folke/snacks.nvim",
@@ -6,7 +8,7 @@ return {
     opts = {
       bigfile = { enabled = true },
       dashboard = {
-        enabled = true,
+        enabled = dashboard,
         sections = {
           { section = "header" },
           { section = "keys", gap = 1, padding = 1 },
@@ -15,8 +17,8 @@ return {
         },
       },
     },
-    keys = {
+    keys = dashboard and {
       { "<leader>h", function() Snacks.dashboard() end, desc = "Home / Dashboard" },
-    },
+    } or {},
   },
 }

@@ -3,37 +3,13 @@ return {
     branch = "v3.x",
     dependencies = {"nvim-lua/plenary.nvim", "nvim-tree/nvim-web-devicons", "MunifTanjim/nui.nvim"},
     cmd = "Neotree",
-    keys = {{
-        "<leader>e",
-        function()
-            require("core.sidebar").toggle()
-        end,
-        desc = "Toggle Explorer"
-    }, {
-        "<leader>o",
-        "<cmd>Neotree focus<CR>",
-        desc = "Focus Explorer"
-    }},
     config = function()
         require("neo-tree").setup({
             close_if_last_window = true,
             popup_border_style = "rounded",
             enable_git_status = true,
             enable_diagnostics = true,
-            event_handlers = {
-                {
-                    event = "neo_tree_window_after_open",
-                    handler = function()
-                        require("core.sidebar").on_tree_open()
-                    end
-                },
-                {
-                    event = "neo_tree_window_after_close",
-                    handler = function()
-                        require("core.sidebar").on_tree_close()
-                    end
-                }
-            },
+            open_files_do_not_replace_types = require("core.sidebar").protected_filetypes(),
             default_component_configs = {
                 indent = {
                     indent_size = 2,

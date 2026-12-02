@@ -1,173 +1,355 @@
--- Explorer + VimTeX ToC stacked in one left column:
---
---   +------------------+
---   | neo-tree (60%)   |
---   +------------------+
---   | vimtex toc (40%) |
---   +------------------+
---
--- <leader>e toggles both; in non-tex buffers it is just the explorer.
+local settings = require("core.settings")
+local config = settings.sidebar
+local api = vim.api
 local M = {}
+local tabs = {}
+local panels = {}
+local documents = {}
 
-local TREE_FT = "neo-tree"
-local TOC_FT = "vimtex-toc"
-
-local function find_win(ft)
-	for _, win in ipairs(vim.api.nvim_list_wins()) do
-		if vim.bo[vim.api.nvim_win_get_buf(win)].filetype == ft then
-			return win
-		end
-	end
+for _, panel in ipairs(config.panels) do
+  assert(not panels[panel.id], "Duplicate sidebar panel: " .. panel.id)
+  panels[panel.id] = panel
 end
 
-local function has_vimtex(buf)
-	local ok, vt = pcall(vim.api.nvim_buf_get_var, buf, "vimtex")
-	return ok and type(vt) == "table" and next(vt) ~= nil
+local function normalize(path)
+  path = vim.fn.fnamemodify(vim.fn.expand(path), ":p")
+  return vim.uv.fs_realpath(path) or vim.fs.normalize(path)
 end
 
-local function is_editor_win(win)
-	if not win or not vim.api.nvim_win_is_valid(win) then
-		return false
-	end
-	if vim.api.nvim_win_get_config(win).relative ~= "" then
-		return false
-	end
-	local buf = vim.api.nvim_win_get_buf(win)
-	local ft = vim.bo[buf].filetype
-	return ft ~= TREE_FT and ft ~= TOC_FT and ft ~= "" and vim.bo[buf].buftype == ""
+local projects = {}
+for root, profile in pairs(config.projects) do
+  projects[normalize(root)] = profile
 end
 
-local function close_toc()
-	local win = find_win(TOC_FT)
-	if win then
-		pcall(vim.api.nvim_win_close, win, true)
-	end
+local function is_split(win)
+  return api.nvim_win_is_valid(win) and api.nvim_win_get_config(win).relative == ""
+    and not api.nvim_win_get_config(win).external
 end
 
-local function open_toc_below(tree_win, tex_buf)
-	close_toc()
+local function matches(panel, win)
+  if not is_split(win) then return false end
+  local buf = api.nvim_win_get_buf(win)
+  return vim.bo[buf].filetype == panel.ft and (not panel.match or panel.match(buf, win))
+end
 
-	-- Split the explorer window horizontally, then let VimTeX fill the new
-	-- window. `split_pos = full` makes `:VimtexTocOpen` reuse this window
-	-- instead of opening yet another split.
-	local split_pos = "vert leftabove"
-	local toc_config = vim.g.vimtex_toc_config
-	if type(toc_config) == "table" and type(toc_config.split_pos) == "string" then
-		split_pos = toc_config.split_pos
-	end
+local function scan(tab)
+  local wins = {}
+  for _, win in ipairs(api.nvim_tabpage_list_wins(tab)) do
+    for _, panel in ipairs(config.panels) do
+      if matches(panel, win) then
+        wins[panel.id] = win
+        break
+      end
+    end
+  end
+  return wins
+end
 
-	vim.api.nvim_set_current_win(tree_win)
-	vim.cmd("belowright new")
-	local toc_win = vim.api.nvim_get_current_win()
-	vim.api.nvim_win_set_buf(toc_win, tex_buf)
+local function editor(win)
+  if not is_split(win) then return false end
+  local buf = api.nvim_win_get_buf(win)
+  if vim.bo[buf].buftype ~= "" then return false end
+  for _, panel in ipairs(config.panels) do
+    if matches(panel, win) then return false end
+  end
+  return true
+end
 
-	local ok = pcall(function()
-		vim.cmd("let b:vimtex.toc.split_pos = 'full'")
-		vim.cmd("VimtexTocOpen")
-		vim.cmd(("let b:vimtex.toc.split_pos = '%s'"):format(split_pos))
-	end)
-	if not ok then
-		pcall(vim.api.nvim_win_close, toc_win, true)
-		vim.api.nvim_set_current_win(tree_win)
-		return
-	end
+function M.editor(tab, preferred)
+  if preferred and editor(preferred) and api.nvim_win_get_tabpage(preferred) == tab then
+    return preferred
+  end
+  for _, win in ipairs(api.nvim_tabpage_list_wins(tab)) do
+    if editor(win) then return win end
+  end
+end
 
-	local toc = find_win(TOC_FT)
-	if toc then
-		local total = vim.api.nvim_win_get_height(tree_win) + vim.api.nvim_win_get_height(toc)
-		local toc_h = math.max(4, math.floor(total * 0.4 + 0.5))
-		pcall(vim.api.nvim_win_set_height, toc, toc_h)
-		pcall(vim.api.nvim_win_set_height, tree_win, math.max(4, total - toc_h))
-	end
-	vim.api.nvim_set_current_win(tree_win)
+local function document_in(dir)
+  if not settings.plugins.latex then return end
+  for _, name in ipairs(vim.g.vimtex_main_names or { "main", "master", "index" }) do
+    local file = vim.fs.joinpath(dir, name .. ".tex")
+    if vim.fn.filereadable(file) == 1 then return file end
+  end
+end
+
+local function context(tab, win)
+  local buf = api.nvim_win_get_buf(win)
+  local name = api.nvim_buf_get_name(buf)
+  local cwd = normalize(vim.fn.getcwd(-1, vim.fn.tabpagenr()))
+  local tex = settings.plugins.latex and vim.b[buf].vimtex
+  local main = type(tex) == "table" and type(tex.tex) == "string" and normalize(tex.tex) or nil
+  local texroot = main and vim.fs.dirname(main)
+  if texroot then documents[texroot] = main end
+  local dir = name == "" and cwd or normalize(vim.fs.dirname(name))
+  local root, profile
+
+  while dir do
+    local local_main = documents[dir] or document_in(dir)
+    if projects[dir] or local_main or vim.uv.fs_stat(vim.fs.joinpath(dir, ".git")) then
+      root, main = dir, local_main or main
+      profile = projects[dir]
+      break
+    end
+    if name == "" then break end
+    local parent = vim.fs.dirname(dir)
+    if parent == dir then break end
+    dir = parent
+  end
+
+  root = root or texroot or cwd
+  return {
+    tab = tab, win = win, buf = buf, root = root, main = main,
+    profile = profile or (main and "tex" or "default"),
+  }
+end
+
+local function available(state, id)
+  return panels[id] and (id ~= "latex_toc" or state.ctx.main ~= nil)
+    and vim.tbl_contains(config.profiles[state.profile] or {}, id)
+end
+
+local function selection(state)
+  local ids = state.history[state.ctx.root .. "\n" .. state.profile]
+  if not ids then
+    ids = {}
+    for _, id in ipairs(config.profiles[state.profile] or {}) do
+      if available(state, id) then ids[id] = true end
+    end
+  end
+  return vim.deepcopy(ids)
+end
+
+local function remember(state, ids)
+  if next(ids) then state.history[state.ctx.root .. "\n" .. state.profile] = ids end
+end
+
+local function actual_ids(state)
+  local ids = {}
+  for id in pairs(scan(state.ctx.tab)) do ids[id] = true end
+  return ids
+end
+
+local function update_state()
+  local tab = api.nvim_get_current_tabpage()
+  local state = tabs[tab] or { history = {}, wins = {} }
+  tabs[tab] = state
+  if state.busy then return state end
+  local current = api.nvim_get_current_win()
+  local win = editor(current) and current or M.editor(tab, state.ctx and state.ctx.win)
+  if not win then return state end
+  local old = state.ctx
+  local name = api.nvim_buf_get_name(api.nvim_win_get_buf(win))
+  if old and name == "" and vim.bo[api.nvim_win_get_buf(win)].filetype == "" then
+    state.ctx.win = win
+  else
+    state.ctx = context(tab, win)
+  end
+  state.profile = state.override or state.ctx.profile
+  return state, old
+end
+
+local function operate(state, desired, reopen)
+  if not state.ctx or state.busy then return end
+  state.busy = true
+  local ctx = state.ctx
+  local ok, err = pcall(function()
+    local wins = scan(ctx.tab)
+    for id, win in pairs(wins) do
+      if reopen or not desired[id] then
+        if panels[id].close then
+          panels[id].close(win, ctx)
+        else
+          api.nvim_win_close(win, false)
+        end
+        wins[id] = nil
+      end
+    end
+    local target = M.editor(ctx.tab, ctx.win)
+    if target then api.nvim_set_current_win(target) end
+    for _, panel in ipairs(config.panels) do
+      if desired[panel.id] and available(state, panel.id) and not wins[panel.id] then
+        panel.open(ctx)
+      end
+    end
+  end)
+  state.wins = scan(ctx.tab)
+  state.busy = false
+  if not ok then vim.notify(tostring(err), vim.log.levels.ERROR, { title = "Sidebar" }) end
+end
+
+local function sync()
+  local state, old = update_state()
+  if not state.ctx or state.busy then return state end
+  if old and (old.root ~= state.ctx.root or old.main ~= state.ctx.main or old.profile ~= state.ctx.profile) then
+    local ids = actual_ids(state)
+    if next(ids) then
+      remember({ ctx = old, profile = state.override or old.profile, history = state.history }, ids)
+      operate(state, selection(state), true)
+    end
+  end
+  state.wins = scan(state.ctx.tab)
+  return state
 end
 
 function M.toggle()
-	if find_win(TREE_FT) then
-		pcall(vim.cmd, "Neotree close")
-		close_toc()
-		return
-	end
-
-	M._tex_buf = nil
-	local buf = vim.api.nvim_get_current_buf()
-	if vim.bo[buf].filetype == "tex" and has_vimtex(buf) then
-		M._tex_buf = buf
-		if is_editor_win(vim.api.nvim_get_current_win()) then
-			M._editor_win = vim.api.nvim_get_current_win()
-		end
-	end
-	vim.cmd("Neotree toggle")
+  local state = sync()
+  if not state.ctx then return end
+  local ids = actual_ids(state)
+  if next(ids) then
+    remember(state, ids)
+    operate(state, {})
+  else
+    operate(state, selection(state))
+  end
 end
 
-function M.on_tree_open()
-	local tex_buf = M._tex_buf
-	M._tex_buf = nil
-	if not tex_buf or not vim.api.nvim_buf_is_valid(tex_buf) then
-		return
-	end
-	local tree_win = find_win(TREE_FT)
-	if not tree_win then
-		return
-	end
-	vim.schedule(function()
-		if vim.api.nvim_win_is_valid(tree_win) then
-			open_toc_below(tree_win, tex_buf)
-		end
-	end)
+function M.toggle_panel(id)
+  local state = sync()
+  if not state.ctx or not available(state, id) then
+    vim.notify("Panel unavailable in this project: " .. id, vim.log.levels.INFO)
+    return
+  end
+  local ids = actual_ids(state)
+  remember(state, vim.deepcopy(ids))
+  ids[id] = not ids[id] or nil
+  remember(state, ids)
+  operate(state, ids)
 end
 
-function M.on_tree_close()
-	close_toc()
+local function focus_explorer(reveal)
+  local state = sync()
+  if not state.ctx or not available(state, "explorer") then return end
+  local ids = actual_ids(state)
+  ids.explorer = true
+  operate(state, ids)
+  remember(state, ids)
+  if reveal then
+    vim.cmd("Neotree reveal left")
+  elseif state.wins.explorer then
+    api.nvim_set_current_win(state.wins.explorer)
+  end
 end
 
--- The ToC window: `o`/`<CR>` jump to the entry in the editor window and keep
--- the ToC open. <Space> is unmapped because it is the leader key here.
-function M.activate_entry()
-	local target = M._editor_win
-	if not is_editor_win(target) then
-		target = nil
-		for _, win in ipairs(vim.api.nvim_list_wins()) do
-			if is_editor_win(win) then
-				target = win
-				break
-			end
-		end
-	end
-	if target then
-		pcall(vim.cmd, ("let b:vimtex.toc.winid_prev = %d"):format(target))
-	end
-	vim.cmd("call b:toc.activate_current(0)")
+function M.protected_filetypes()
+  local result = { "terminal", "Trouble", "qf", "edgy" }
+  for _, panel in ipairs(config.panels) do
+    if panel.id ~= "explorer" then result[#result + 1] = panel.ft end
+  end
+  return result
 end
 
-function M.on_toc_created()
-	local buf = vim.api.nvim_get_current_buf()
-	pcall(vim.keymap.del, "n", "<Space>", { buffer = buf })
-	local opts = { buffer = buf, silent = true, nowait = true, desc = "Open entry in editor" }
-	for _, lhs in ipairs({ "o", "<CR>", "<2-LeftMouse>" }) do
-		vim.keymap.set("n", lhs, M.activate_entry, opts)
-	end
+function M.layout()
+  local views = {}
+  for _, panel in ipairs(config.panels) do
+    views[#views + 1] = {
+      ft = panel.ft, title = panel.title, filter = function(_, win) return matches(panel, win) end,
+      size = { height = panel.height }, wo = panel.wo,
+    }
+  end
+  return {
+    left = views,
+    options = { left = { size = function() return math.min(config.width, math.floor(vim.o.columns * 0.45)) end } },
+    animate = { enabled = false },
+    keys = { ["Q"] = M.toggle, ["<c-q>"] = false },
+  }
+end
+
+local function command(args)
+  local state = sync()
+  if not state.ctx then return end
+  local action, value = unpack(args.fargs)
+  local tab = state.ctx.tab
+  if action == "profile" then
+    local function apply(profile)
+      if not profile or api.nvim_get_current_tabpage() ~= tab then return end
+      if profile ~= "auto" and not config.profiles[profile] then
+        vim.notify("Unknown sidebar profile: " .. profile, vim.log.levels.WARN)
+        return
+      end
+      state.override = profile ~= "auto" and profile or nil
+      state.profile = state.override or state.ctx.profile
+      if next(actual_ids(state)) then
+        operate(state, selection(state))
+      end
+    end
+    if value then return apply(value) end
+    local choices = vim.tbl_keys(config.profiles)
+    table.sort(choices)
+    table.insert(choices, 1, "auto")
+    vim.ui.select(choices, { prompt = "Sidebar profile" }, apply)
+  elseif action == "panel" then
+    if value then return M.toggle_panel(value) end
+    local choices = vim.tbl_filter(function(id) return available(state, id) end, config.profiles[state.profile] or {})
+    local open = actual_ids(state)
+    vim.ui.select(choices, {
+      prompt = "Sidebar panel",
+      format_item = function(id) return (open[id] and "✓ " or "  ") .. panels[id].title end,
+    }, function(id)
+      if id and api.nvim_get_current_tabpage() == tab then M.toggle_panel(id) end
+    end)
+  else
+    M.toggle()
+  end
 end
 
 function M.setup()
-	local win = vim.api.nvim_get_current_win()
-	M._editor_win = is_editor_win(win) and win or nil
-	vim.api.nvim_create_autocmd("WinEnter", {
-		callback = function()
-			-- Defer: a sidebar window is often still an empty buffer when
-			-- WinEnter fires, so its filetype is only final a tick later.
-			local win = vim.api.nvim_get_current_win()
-			vim.schedule(function()
-				if is_editor_win(win) then
-					M._editor_win = win
-				end
-			end)
-		end,
-	})
-	vim.api.nvim_create_autocmd("User", {
-		pattern = "VimtexEventTocCreated",
-		callback = M.on_toc_created,
-	})
+  local group = api.nvim_create_augroup("ProjectSidebar", { clear = true })
+  local scheduled = false
+  api.nvim_create_autocmd({ "BufEnter", "WinEnter", "TabEnter", "DirChanged" }, {
+    group = group,
+    callback = function()
+      if scheduled then return end
+      scheduled = true
+      vim.schedule(function()
+        scheduled = false
+        if vim.v.exiting == vim.NIL then sync() end
+      end)
+    end,
+  })
+  api.nvim_create_autocmd("WinClosed", {
+    group = group,
+    callback = function(args)
+      local win = tonumber(args.match)
+      for _, state in pairs(tabs) do
+        if not state.busy then
+          for id, tracked in pairs(state.wins) do
+            if win == tracked then
+              local previous = {}
+              for other in pairs(state.wins) do previous[other] = true end
+              state.wins[id] = nil
+              previous[id] = next(state.wins) == nil and true or nil
+              remember(state, previous)
+              break
+            end
+          end
+        end
+      end
+    end,
+  })
+  api.nvim_create_autocmd("TabClosed", {
+    group = group,
+    callback = function()
+      for tab in pairs(tabs) do
+        if not api.nvim_tabpage_is_valid(tab) then tabs[tab] = nil end
+      end
+    end,
+  })
+  api.nvim_create_user_command("Sidebar", command, {
+    nargs = "*",
+    complete = function(_, line)
+      if line:match("^Sidebar%s+profile%s") then
+        return vim.list_extend({ "auto" }, vim.tbl_keys(config.profiles))
+      elseif line:match("^Sidebar%s+panel%s") then
+        return vim.tbl_keys(panels)
+      end
+      return { "panel", "profile" }
+    end,
+  })
+  vim.keymap.set("n", "<leader>e", M.toggle, { desc = "Toggle project sidebar" })
+  vim.keymap.set("n", "<leader>fe", function() M.toggle_panel("explorer") end, { desc = "Toggle file tree" })
+  vim.keymap.set("n", "<leader>ft", function() M.toggle_panel("latex_toc") end, { desc = "Toggle LaTeX TOC" })
+  vim.keymap.set("n", "<leader>o", function() focus_explorer(false) end, { desc = "Focus file tree" })
+  vim.keymap.set("n", "<leader>ff", function() focus_explorer(true) end, { desc = "Reveal current file" })
 end
 
 return M
